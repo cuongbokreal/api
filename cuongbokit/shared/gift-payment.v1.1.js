@@ -1,16 +1,22 @@
 /*
- * CuongbokIT Gift Payment Runtime v1.1.2
+ * CuongbokIT Gift Payment Runtime v1.1.3
  *
  * Browser-only. Payment validity is still decided only by the configured
  * Apps Script endpoint. With manualStart enabled, no transaction request is
  * made until the customer explicitly confirms they have transferred money.
- * Mirrors active sessions to localStorage so MoMo/TikTok/Zalo tab kills do not
- * lose a customer's paid Donate ID.
+ *
+ * v1.1.3 improvements:
+ * - Mirrors active sessions to localStorage so MoMo/TikTok/Zalo tab kills do
+ *   not lose a customer's paid Donate ID.
+ * - Instant re-check when returning from banking app (visibilitychange/focus).
+ * - One-tap "Copy nội dung CK" & "Lưu mã QR" helpers inside payment modal.
+ * - Live poll attempt counter + manual "Kiểm tra lại ngay" trigger.
+ * - Locks backdrop/Escape close while post-payment upload/save is running.
  */
 (function (global) {
   'use strict';
 
-  var VERSION = '1.1.2';
+  var VERSION = '1.1.3';
 
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
 
@@ -50,10 +56,35 @@
     catch (ignoredLocal) {}
   }
 
+  function copyText(text) {
+    if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
+      return global.navigator.clipboard.writeText(text).catch(function () {
+        return fallbackCopy(text);
+      });
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+
+  function fallbackCopy(text) {
+    try {
+      var ta = global.document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+      global.document.body.appendChild(ta);
+      ta.select();
+      global.document.execCommand('copy');
+      ta.remove();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function request(url, timeoutMs) {
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     var timeoutId = global.setTimeout(function () { if (controller) controller.abort(); }, timeoutMs);
-    return global.fetch(url, controller ? { signal: controller.signal } : {})
+    return global.fetch(url, controller ? { signal: controller.signal, cache: 'no-store' } : { cache: 'no-store' })
       .then(function (response) {
         if (!response.ok) throw new Error('Payment status request failed');
         return response.json();
@@ -68,13 +99,16 @@
 
     var state = null;
     var pollTimer = null;
+    var inFlight = false;
+    var checkAttempts = 0;
     var processing = false;
     var closedForCompletion = false;
     var manualStart = config.manualStart === true;
     var pollIntervalMs = config.pollIntervalMs || 5000;
-    var requestTimeoutMs = config.requestTimeoutMs || 10000;
+    var requestTimeoutMs = config.requestTimeoutMs || 12000;
     var expiresInMs = config.expiresInMs || 15 * 60 * 1000;
     var swal = config.swal;
+    var resumeListenerBound = false;
 
     function persist() { if (state) save(config.storageKey, state); }
     function clearPoll() { if (pollTimer) global.clearTimeout(pollTimer); pollTimer = null; }
@@ -100,13 +134,28 @@
       var action = root && root.querySelector('#gift-payment-action');
       if (!action) return;
       if (kind === 'confirm') {
-        action.innerHTML = '<button class="gift-payment-confirm" id="gift-payment-confirm" type="button">Tôi đã chuyển khoản — kiểm tra ngay</button>';
+        action.innerHTML =
+          '<div class="gift-payment-confirm-callout">' +
+            '<span class="gift-payment-confirm-label">Bước cuối sau khi chuyển khoản</span>' +
+            '<button class="gift-payment-confirm" id="gift-payment-confirm" type="button">' +
+              '<span class="gift-payment-confirm-icon">✓</span>' +
+              '<span>Tôi đã chuyển khoản — kiểm tra ngay<small>Tự động kiểm tra và tạo link quà ngay khi nhận tiền</small></span>' +
+            '</button>' +
+          '</div>';
         action.querySelector('#gift-payment-confirm').addEventListener('click', beginChecking);
       } else if (kind === 'retry') {
         action.innerHTML = '<button class="gift-payment-confirm" id="gift-payment-retry" type="button">Tạo lại link quà</button>';
         action.querySelector('#gift-payment-retry').addEventListener('click', processPaid);
       } else if (kind === 'checking') {
-        action.innerHTML = '<button class="gift-payment-confirm" disabled="disabled" type="button">Đang kiểm tra giao dịch…</button>';
+        action.innerHTML =
+          '<button class="gift-payment-confirm" disabled="disabled" type="button">Đang kiểm tra giao dịch…</button>' +
+          '<button class="gift-payment-recheck" id="gift-payment-recheck" type="button">Kiểm tra lại ngay</button>';
+        var recheckBtn = action.querySelector('#gift-payment-recheck');
+        if (recheckBtn) {
+          recheckBtn.addEventListener('click', function () {
+            if (!inFlight && state && state.status === 'checking') schedulePoll(0);
+          });
+        }
       } else {
         action.innerHTML = '';
       }
@@ -120,41 +169,87 @@
       if (!root) return;
       var qr = root.querySelector('#gift-payment-qr');
       var summary = root.querySelector('#gift-payment-summary');
-      if (qr) qr.src = qrUrl();
+      var saveLink = root.querySelector('#gift-payment-save-qr');
+      var nextQr = qrUrl();
+      if (qr) qr.src = nextQr;
+      if (saveLink) saveLink.href = nextQr;
       if (summary) summary.innerHTML = 'Nội dung: <b>' + transferContent() + '</b> | <b>' + amount().toLocaleString('vi-VN') + 'đ</b>';
     }
 
     function paymentHtml() {
-      var copyText = manualStart
-        ? 'Quét mã trong app ngân hàng. Khi đã chuyển khoản xong, bấm nút bên dưới để bắt đầu kiểm tra.'
+      var copyTextMsg = manualStart
+        ? 'Quét mã trong app ngân hàng (hoặc bấm Lưu mã QR / Copy nội dung). Khi chuyển xong, bấm nút xác nhận bên dưới.'
         : 'Quét mã trong app ngân hàng. Khi quay lại trang này, hệ thống sẽ tự kiểm tra giao dịch.';
+      var currentQr = qrUrl();
       return '' +
-        '<div class="gift-payment" data-gift-payment="v1.1">' +
-          '<p class="gift-payment-copy">' + copyText + '</p>' +
+        '<div class="gift-payment" data-gift-payment="v1.1.3">' +
+          '<p class="gift-payment-copy">' + copyTextMsg + '</p>' +
           '<label class="gift-payment-label" for="gift-payment-amount">Số tiền donate</label>' +
           '<input id="gift-payment-amount" min="' + (Number(config.minAmount) || 0) + '" type="number" value="' + amount() + '" ' + (state.status === 'pending' ? '' : 'disabled="disabled"') + ' />' +
-          '<div class="gift-payment-qr-wrap"><img alt="Mã QR thanh toán" id="gift-payment-qr" src="' + qrUrl() + '" /></div>' +
+          '<div class="gift-payment-qr-wrap"><img alt="Mã QR thanh toán" id="gift-payment-qr" src="' + currentQr + '" /></div>' +
           '<p class="gift-payment-summary" id="gift-payment-summary">Nội dung: <b>' + transferContent() + '</b> | <b>' + amount().toLocaleString('vi-VN') + 'đ</b></p>' +
-          '<p class="gift-payment-warning"><strong>Lưu ý:</strong> Không chỉnh sửa nội dung chuyển khoản. Hãy giữ đúng Donate ID và thanh toán ít nhất số tiền trên mã QR; giao dịch thiếu tiền sẽ không tạo được quà.</p>' +
+          '<div class="gift-payment-tools">' +
+            '<button class="gift-payment-tool-btn" id="gift-payment-copy-content" type="button">📋 Copy nội dung CK</button>' +
+            '<a class="gift-payment-tool-btn" download="qr-thanh-toan-' + state.donateId + '.png" href="' + currentQr + '" id="gift-payment-save-qr" rel="noopener" target="_blank">📥 Mở / Lưu mã QR</a>' +
+          '</div>' +
+          '<p class="gift-payment-warning"><strong>Lưu ý:</strong> Không chỉnh sửa nội dung chuyển khoản. Hãy giữ đúng Donate ID và thanh toán ít nhất số tiền tối thiểu; giao dịch thiếu tiền sẽ không tạo được quà.</p>' +
           '<p class="gift-payment-status" id="gift-payment-status"></p>' +
           '<div class="gift-payment-action" id="gift-payment-action"></div>' +
-          '<p class="gift-payment-help">Bạn có thể đóng tạm hộp này hoặc quay lại từ app ngân hàng; phiên thanh toán sẽ được khôi phục trong thời hạn còn lại.</p>' +
+          '<p class="gift-payment-help">Bạn có thể chuyển sang app ngân hàng rồi quay lại; phiên thanh toán &amp; ảnh gốc luôn được tự động khôi phục.</p>' +
         '</div>';
+    }
+
+    function onAppReturn() {
+      if (global.document && global.document.hidden) return;
+      if (!state || processing || inFlight || !popup()) return;
+      if (state.status === 'checking') {
+        setStatus('Đã quay lại trang. Đang kiểm tra giao dịch ngay…');
+        schedulePoll(150);
+      }
+    }
+
+    function bindReturnListeners() {
+      if (resumeListenerBound) return;
+      resumeListenerBound = true;
+      if (global.document) global.document.addEventListener('visibilitychange', onAppReturn);
+      global.addEventListener('focus', onAppReturn);
+    }
+
+    function unbindReturnListeners() {
+      if (!resumeListenerBound) return;
+      resumeListenerBound = false;
+      if (global.document) global.document.removeEventListener('visibilitychange', onAppReturn);
+      global.removeEventListener('focus', onAppReturn);
     }
 
     function open(resumed) {
       closedForCompletion = false;
+      checkAttempts = 0;
       swal.fire({
         title: (config.title || 'Thanh toán') + ' <small>#' + state.donateId + '</small>',
         html: paymentHtml(),
         showCancelButton: true,
         showConfirmButton: false,
         cancelButtonText: config.cancelText || 'Đóng tạm',
+        allowOutsideClick: function () { return !processing; },
+        allowEscapeKey: function () { return !processing; },
         customClass: { popup: config.popupClass || '' },
         didOpen: function () {
+          bindReturnListeners();
           var root = popup();
           var amountInput = root && root.querySelector('#gift-payment-amount');
           if (amountInput && state.status === 'pending') amountInput.addEventListener('input', function () { updateAmount(amountInput.value); });
+
+          var copyBtn = root && root.querySelector('#gift-payment-copy-content');
+          if (copyBtn) {
+            copyBtn.addEventListener('click', function () {
+              copyText(transferContent()).then(function () {
+                var old = copyBtn.textContent;
+                copyBtn.textContent = '✓ Đã sao chép nội dung!';
+                global.setTimeout(function () { if (copyBtn) copyBtn.textContent = old; }, 1800);
+              });
+            });
+          }
 
           if (state.status === 'checking') {
             setAction('checking');
@@ -162,7 +257,7 @@
             schedulePoll(0);
           } else if (state.status === 'paid') {
             setAction('retry');
-            setStatus('Đã nhận thanh toán. Bạn có thể tiếp tục tạo link quà.', 'gift-payment-status gift-payment-success');
+            setStatus('Đã nhận thanh toán. Bạn có thể bấm nút bên dưới để tạo link quà ngay.', 'gift-payment-status gift-payment-success');
           } else {
             setAction(manualStart ? 'confirm' : '');
             setStatus(resumed ? 'Đã khôi phục mã QR. Chỉ kiểm tra khi bạn bấm xác nhận.' : 'Sẵn sàng nhận thanh toán.');
@@ -171,6 +266,7 @@
         },
         willClose: function () {
           clearPoll();
+          unbindReturnListeners();
           // Keep pending/checking/paid state so a reload or bank-app return can recover it.
           if (!closedForCompletion) persist();
         }
@@ -188,6 +284,7 @@
         setStatus('Phiên thanh toán đã hết hạn. Hãy tạo mã QR mới.', 'gift-payment-status gift-payment-error');
         return;
       }
+      checkAttempts = 0;
       state.status = 'checking';
       state.checkStartedAt = Date.now();
       persist();
@@ -200,8 +297,9 @@
       if (!state || state.status !== 'paid' || processing) return;
       processing = true;
       setAction('');
-      setStatus('Đã nhận thanh toán. Đang tạo link quà…', 'gift-payment-status gift-payment-success');
-      Promise.resolve(config.onPaid(copy(state))).then(function (completed) {
+      setStatus('Đã nhận thanh toán! Đang tải ảnh và tạo link quà…', 'gift-payment-status gift-payment-success');
+      var paidSnapshot = copy(state);
+      Promise.resolve(config.onPaid(paidSnapshot)).then(function (completed) {
         processing = false;
         if (completed === false) {
           setAction('retry');
@@ -217,7 +315,7 @@
     }
 
     function checkPayment() {
-      if (!state || !popup() || processing || state.status !== 'checking') return;
+      if (!state || !popup() || processing || inFlight || state.status !== 'checking') return;
       if (isExpired()) {
         state.status = 'expired';
         persist();
@@ -225,25 +323,42 @@
         setStatus('Phiên thanh toán đã hết hạn. Hãy tạo mã QR mới.', 'gift-payment-status gift-payment-error');
         return;
       }
+      inFlight = true;
+      checkAttempts += 1;
       request(config.statusUrl(state), requestTimeoutMs).then(function (data) {
+        inFlight = false;
+        if (!state || state.status !== 'checking') return;
         if (!config.isPaid(data, state)) {
           if (typeof config.onUnpaid === 'function') {
             var message = config.onUnpaid(data, state);
-            if (message) setStatus(String(message), 'gift-payment-status gift-payment-error');
+            if (message) {
+              var suffix = checkAttempts > 1 ? ' (đang tự động kiểm tra lần ' + checkAttempts + '…)' : '';
+              setStatus(String(message) + suffix, 'gift-payment-status gift-payment-error');
+            }
           }
-          schedulePoll(pollIntervalMs);
+          if (popup()) schedulePoll(pollIntervalMs);
           return;
         }
         state.status = 'paid';
         persist();
         processPaid();
       }).catch(function () {
-        if (state && state.status === 'checking' && popup()) schedulePoll(pollIntervalMs);
+        inFlight = false;
+        if (state && state.status === 'checking' && popup()) {
+          setStatus('Kết nối hơi chậm, đang tự động kiểm tra lại (lần ' + checkAttempts + ')…');
+          schedulePoll(pollIntervalMs);
+        }
       });
     }
 
     function start() {
       if (state && (state.status === 'pending' || state.status === 'checking' || state.status === 'paid') && !isExpired()) {
+        open(true);
+        return copy(state);
+      }
+      var saved = load(config.storageKey);
+      if (saved && saved.giftId === (config.giftId || '') && saved.status !== 'expired' && saved.expiresAt && Date.now() < saved.expiresAt) {
+        state = saved;
         open(true);
         return copy(state);
       }
@@ -271,12 +386,11 @@
       return true;
     }
 
-    function cancel() { clearPoll(); state = null; processing = false; remove(config.storageKey); }
-    function complete() { clearPoll(); closedForCompletion = true; state = null; processing = false; remove(config.storageKey); }
+    function cancel() { clearPoll(); unbindReturnListeners(); inFlight = false; state = null; processing = false; remove(config.storageKey); }
+    function complete() { clearPoll(); unbindReturnListeners(); inFlight = false; closedForCompletion = true; state = null; processing = false; remove(config.storageKey); }
 
     return { start: start, resume: resume, cancel: cancel, complete: complete, snapshot: function () { return state ? copy(state) : null; } };
   }
 
   global.GiftPayment = { version: VERSION, create: create };
 })(window);
-
