@@ -1,30 +1,53 @@
 /*
- * CuongbokIT Gift Payment Runtime v1.1.1
+ * CuongbokIT Gift Payment Runtime v1.1.2
  *
  * Browser-only. Payment validity is still decided only by the configured
  * Apps Script endpoint. With manualStart enabled, no transaction request is
  * made until the customer explicitly confirms they have transferred money.
+ * Mirrors active sessions to localStorage so MoMo/TikTok/Zalo tab kills do not
+ * lose a customer's paid Donate ID.
  */
 (function (global) {
   'use strict';
 
-  var VERSION = '1.1.1';
+  var VERSION = '1.1.2';
 
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
 
+  function parseSaved(raw) {
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (error) { return null; }
+  }
+
   function load(key) {
-    try { var raw = global.sessionStorage.getItem(key); return raw ? JSON.parse(raw) : null; }
-    catch (error) { return null; }
+    try {
+      var fromSession = parseSaved(global.sessionStorage.getItem(key));
+      if (fromSession) return fromSession;
+    } catch (ignored) {}
+    try {
+      var fromLocal = parseSaved(global.localStorage.getItem(key + '.ls'));
+      if (fromLocal && fromLocal.expiresAt && Date.now() < fromLocal.expiresAt && fromLocal.status !== 'expired') {
+        try { global.sessionStorage.setItem(key, JSON.stringify(fromLocal)); } catch (ignoredSync) {}
+        return fromLocal;
+      }
+      if (fromLocal) global.localStorage.removeItem(key + '.ls');
+    } catch (ignoredLocal) {}
+    return null;
   }
 
   function save(key, value) {
-    try { global.sessionStorage.setItem(key, JSON.stringify(value)); }
+    var serialised = JSON.stringify(value);
+    try { global.sessionStorage.setItem(key, serialised); }
     catch (error) { /* Storage is an enhancement, never a payment blocker. */ }
+    try { global.localStorage.setItem(key + '.ls', serialised); }
+    catch (ignoredLocal) {}
   }
 
   function remove(key) {
     try { global.sessionStorage.removeItem(key); }
     catch (error) { /* Ignore unavailable browser storage. */ }
+    try { global.localStorage.removeItem(key + '.ls'); }
+    catch (ignoredLocal) {}
   }
 
   function request(url, timeoutMs) {
