@@ -14,7 +14,7 @@
 (function (global) {
   'use strict';
 
-  var VERSION = '1.1.4';
+  var VERSION = '1.1.5';
   var activeProgressApi = null;
 
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
@@ -401,13 +401,17 @@
       setStatus('✓ Thanh toán thành công! Đang tạo link quà cho bạn…', 'gift-payment-status gift-payment-success');
       startProgressTrickle();
       var paidSnapshot = copy(state);
-      Promise.resolve(config.onPaid(paidSnapshot)).then(function (completed) {
-        if (completed === false) {
+      Promise.resolve(config.onPaid(paidSnapshot)).then(function (result) {
+        var failed = result === false || (result && typeof result === 'object' && result.ok === false);
+        if (failed) {
+          var reason = (result && typeof result === 'object' && result.message)
+            ? String(result.message)
+            : 'Đã nhận thanh toán nhưng chưa tạo được quà. Bạn có thể thử tạo lại link.';
           processing = false;
           clearProgress();
           setCancelVisible(true);
           setAction('retry');
-          setStatus('Đã nhận thanh toán nhưng chưa tạo được quà. Bạn có thể thử tạo lại link.', 'gift-payment-status gift-payment-error');
+          setStatus(reason, 'gift-payment-status gift-payment-error');
           return;
         }
         if (popup() && popup().querySelector('#gift-payment-progress')) {
@@ -425,12 +429,16 @@
           processing = false;
           complete();
         }
-      }).catch(function () {
+      }).catch(function (err) {
+        if (global.console && global.console.error) global.console.error('[GiftPayment] onPaid failed:', err);
+        var reason = (err && err.message)
+          ? String(err.message)
+          : 'Đã nhận thanh toán nhưng chưa tạo được quà. Bạn có thể thử tạo lại link.';
         processing = false;
         clearProgress();
         setCancelVisible(true);
         setAction('retry');
-        setStatus('Đã nhận thanh toán nhưng chưa tạo được quà. Bạn có thể thử tạo lại link.', 'gift-payment-status gift-payment-error');
+        setStatus(reason, 'gift-payment-status gift-payment-error');
       });
     }
 
