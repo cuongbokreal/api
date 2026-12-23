@@ -1,4 +1,5 @@
 .gift-payment { color: #374151; text-align: center; }
+.gift-payment-paybox.is-hidden { display: none; }
 .gift-payment-copy, .gift-payment-help { font-size: 13px; line-height: 1.45; margin: 0 0 12px; }
 .gift-payment-help { color: #6b7280; margin-top: 12px; }
 .gift-payment-warning { background: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; color: #9a3412; font-size: 12px; line-height: 1.45; margin: 10px 0 0; padding: 8px 10px; text-align: left; }
@@ -11,9 +12,20 @@
 .gift-payment-tools { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 8px; }
 .gift-payment-tool-btn { align-items: center; background: #fff; border: 1px solid #d1d5db; border-radius: 8px; color: #1f2937; cursor: pointer; display: inline-flex; font-size: 12px; font-weight: 700; gap: 4px; padding: 7px 11px; text-decoration: none; transition: background .15s ease, border-color .15s ease; }
 .gift-payment-tool-btn:hover { background: #f9fafb; border-color: #9ca3af; }
-.gift-payment-status { color: #ea580c; font-size: 13px; font-weight: 700; margin: 14px 0 0; }
+.gift-payment-status { color: #ea580c; font-size: 13.5px; font-weight: 700; margin: 14px 0 0; }
 .gift-payment-success { color: #16a34a; }
 .gift-payment-error { color: #dc2626; }
+.gift-payment-progress { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; margin: 14px 0 4px; padding: 12px 14px; text-align: left; }
+.gift-payment-progress.is-done { background: #f0fdf4; border-color: #86efac; }
+.gift-payment-progress-head { align-items: center; display: flex; gap: 8px; justify-content: space-between; margin-bottom: 8px; }
+.gift-payment-progress-label { color: #334155; font-size: 12.5px; font-weight: 600; line-height: 1.35; }
+.gift-payment-progress.is-done .gift-payment-progress-label { color: #166534; }
+.gift-payment-progress-pct { color: #c026d3; flex-shrink: 0; font-size: 14px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.gift-payment-progress.is-done .gift-payment-progress-pct { color: #16a34a; }
+.gift-payment-progress-track { background: #e2e8f0; border-radius: 999px; height: 11px; overflow: hidden; width: 100%; }
+.gift-payment-progress-fill { background: linear-gradient(90deg, #ec4899, #c026d3, #f43f5e); background-size: 200% 100%; border-radius: 999px; height: 100%; transition: width .35s cubic-bezier(.22, 1, .36, 1), background .25s ease; animation: giftPayShimmer 1.4s linear infinite; }
+.gift-payment-progress-fill.is-done { animation: none; background: linear-gradient(90deg, #16a34a, #22c55e); }
+@keyframes giftPayShimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 .gift-payment-action { margin-top: 14px; }
 .gift-payment-confirm-callout { background: linear-gradient(135deg, #fff1f7, #fdf2f8); border: 1px solid #f9a8d4; border-radius: 12px; padding: 10px; }
 .gift-payment-confirm-label { color: #9d174d; display: block; font-size: 12px; font-weight: 700; margin: 0 0 8px; }

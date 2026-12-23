@@ -1,22 +1,21 @@
 /*
- * CuongbokIT Gift Payment Runtime v1.1.3
+ * CuongbokIT Gift Payment Runtime v1.1.4
  *
  * Browser-only. Payment validity is still decided only by the configured
  * Apps Script endpoint. With manualStart enabled, no transaction request is
  * made until the customer explicitly confirms they have transferred money.
  *
- * v1.1.3 improvements:
- * - Mirrors active sessions to localStorage so MoMo/TikTok/Zalo tab kills do
- *   not lose a customer's paid Donate ID.
- * - Instant re-check when returning from banking app (visibilitychange/focus).
- * - One-tap "Copy nội dung CK" & "Lưu mã QR" helpers inside payment modal.
- * - Live poll attempt counter + manual "Kiểm tra lại ngay" trigger.
- * - Locks backdrop/Escape close while post-payment upload/save is running.
+ * v1.1.4 improvements:
+ * - Smooth animated 0% -> 100% progress bar inside the payment modal from
+ *   payment confirmation through image upload, gift.save, and link/QR completion.
+ * - Exposes GiftPayment.setProgress(pct, label) & clearProgress() for exact
+ *   multi-stage updates across all gift creators and GiftUpload.
  */
 (function (global) {
   'use strict';
 
-  var VERSION = '1.1.3';
+  var VERSION = '1.1.4';
+  var activeProgressApi = null;
 
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
 
@@ -92,6 +91,48 @@
       .finally(function () { global.clearTimeout(timeoutId); });
   }
 
+  function renderProgressOnPopup(root, percent, label) {
+    if (!root) return false;
+    var clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    var box = root.querySelector('#gift-payment-progress');
+    if (!box) {
+      var anchor = root.querySelector('#gift-payment-status') || root.querySelector('.swal2-html-container');
+      if (!anchor) return false;
+      box = global.document.createElement('div');
+      box.id = 'gift-payment-progress';
+      box.className = 'gift-payment-progress';
+      box.setAttribute('role', 'progressbar');
+      box.setAttribute('aria-valuemin', '0');
+      box.setAttribute('aria-valuemax', '100');
+      box.innerHTML =
+        '<div class="gift-payment-progress-head">' +
+          '<span class="gift-payment-progress-label" id="gift-payment-progress-label"></span>' +
+          '<span class="gift-payment-progress-pct" id="gift-payment-progress-pct">0%</span>' +
+        '</div>' +
+        '<div class="gift-payment-progress-track">' +
+          '<div class="gift-payment-progress-fill" id="gift-payment-progress-fill" style="width:0%"></div>' +
+        '</div>';
+      if (anchor.id === 'gift-payment-status') {
+        anchor.insertAdjacentElement('afterend', box);
+      } else {
+        anchor.appendChild(box);
+      }
+    }
+    box.classList.remove('hidden');
+    box.setAttribute('aria-valuenow', String(clamped));
+    var lblEl = box.querySelector('#gift-payment-progress-label');
+    var pctEl = box.querySelector('#gift-payment-progress-pct');
+    var fillEl = box.querySelector('#gift-payment-progress-fill');
+    if (lblEl && label) lblEl.textContent = String(label);
+    if (pctEl) pctEl.textContent = clamped + '%';
+    if (fillEl) {
+      fillEl.style.width = clamped + '%';
+      fillEl.classList.toggle('is-done', clamped >= 100);
+    }
+    box.classList.toggle('is-done', clamped >= 100);
+    return true;
+  }
+
   function create(config) {
     if (!config || !config.storageKey || !config.swal || !config.createDonationId || !config.statusUrl || !config.transferContent || !config.qrUrl || !config.isPaid || !config.onPaid) {
       throw new Error('GiftPayment requires storageKey, swal, createDonationId, statusUrl, transferContent, qrUrl, isPaid and onPaid.');
@@ -99,6 +140,9 @@
 
     var state = null;
     var pollTimer = null;
+    var progressTimer = null;
+    var currentProgress = 0;
+    var progressCeiling = 88;
     var inFlight = false;
     var checkAttempts = 0;
     var processing = false;
@@ -112,6 +156,7 @@
 
     function persist() { if (state) save(config.storageKey, state); }
     function clearPoll() { if (pollTimer) global.clearTimeout(pollTimer); pollTimer = null; }
+    function stopProgressTrickle() { if (progressTimer) global.clearInterval(progressTimer); progressTimer = null; }
     function isExpired() { return !state || Date.now() >= state.expiresAt; }
     function amount() {
       var value = Number(state.amount);
@@ -127,6 +172,44 @@
       if (!status) return;
       status.className = className || 'gift-payment-status';
       status.textContent = message;
+    }
+
+    function setProgress(percent, label) {
+      var target = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+      if (target > currentProgress || target === 0) currentProgress = target;
+      if (target >= 100) {
+        stopProgressTrickle();
+        currentProgress = 100;
+      } else if (target >= 80) {
+        progressCeiling = 96;
+      } else if (target >= 15) {
+        progressCeiling = 88;
+      }
+      renderProgressOnPopup(popup(), currentProgress, label);
+    }
+
+    function clearProgress() {
+      stopProgressTrickle();
+      currentProgress = 0;
+      progressCeiling = 88;
+      var root = popup();
+      var box = root && root.querySelector('#gift-payment-progress');
+      if (box) box.remove();
+    }
+
+    function startProgressTrickle() {
+      stopProgressTrickle();
+      currentProgress = 0;
+      progressCeiling = 88;
+      setProgress(10, 'Đã xác nhận thanh toán! Đang khởi tạo quà…');
+      progressTimer = global.setInterval(function () {
+        if (!popup()) { stopProgressTrickle(); return; }
+        if (currentProgress < progressCeiling) {
+          var step = currentProgress < 35 ? 3 : (currentProgress < 70 ? 2 : 1);
+          currentProgress = Math.min(progressCeiling, currentProgress + step);
+          renderProgressOnPopup(popup(), currentProgress, null);
+        }
+      }, 450);
     }
 
     function setAction(kind) {
@@ -161,6 +244,12 @@
       }
     }
 
+    function setCancelVisible(visible) {
+      var root = popup();
+      var cancelBtn = root && root.querySelector('.swal2-cancel');
+      if (cancelBtn) cancelBtn.style.display = visible ? '' : 'none';
+    }
+
     function updateAmount(value) {
       if (!state || state.status !== 'pending') return;
       state.amount = Math.max(Number(config.minAmount) || 0, Number(value) || 0);
@@ -182,21 +271,29 @@
         : 'Quét mã trong app ngân hàng. Khi quay lại trang này, hệ thống sẽ tự kiểm tra giao dịch.';
       var currentQr = qrUrl();
       return '' +
-        '<div class="gift-payment" data-gift-payment="v1.1.3">' +
-          '<p class="gift-payment-copy">' + copyTextMsg + '</p>' +
-          '<label class="gift-payment-label" for="gift-payment-amount">Số tiền donate</label>' +
-          '<input id="gift-payment-amount" min="' + (Number(config.minAmount) || 0) + '" type="number" value="' + amount() + '" ' + (state.status === 'pending' ? '' : 'disabled="disabled"') + ' />' +
-          '<div class="gift-payment-qr-wrap"><img alt="Mã QR thanh toán" id="gift-payment-qr" src="' + currentQr + '" /></div>' +
-          '<p class="gift-payment-summary" id="gift-payment-summary">Nội dung: <b>' + transferContent() + '</b> | <b>' + amount().toLocaleString('vi-VN') + 'đ</b></p>' +
-          '<div class="gift-payment-tools">' +
-            '<button class="gift-payment-tool-btn" id="gift-payment-copy-content" type="button">📋 Copy nội dung CK</button>' +
-            '<a class="gift-payment-tool-btn" download="qr-thanh-toan-' + state.donateId + '.png" href="' + currentQr + '" id="gift-payment-save-qr" rel="noopener" target="_blank">📥 Mở / Lưu mã QR</a>' +
+        '<div class="gift-payment" data-gift-payment="v1.1.4">' +
+          '<div class="gift-payment-paybox" id="gift-payment-paybox">' +
+            '<p class="gift-payment-copy">' + copyTextMsg + '</p>' +
+            '<label class="gift-payment-label" for="gift-payment-amount">Số tiền donate</label>' +
+            '<input id="gift-payment-amount" min="' + (Number(config.minAmount) || 0) + '" type="number" value="' + amount() + '" ' + (state.status === 'pending' ? '' : 'disabled="disabled"') + ' />' +
+            '<div class="gift-payment-qr-wrap"><img alt="Mã QR thanh toán" id="gift-payment-qr" src="' + currentQr + '" /></div>' +
+            '<p class="gift-payment-summary" id="gift-payment-summary">Nội dung: <b>' + transferContent() + '</b> | <b>' + amount().toLocaleString('vi-VN') + 'đ</b></p>' +
+            '<div class="gift-payment-tools">' +
+              '<button class="gift-payment-tool-btn" id="gift-payment-copy-content" type="button">📋 Copy nội dung CK</button>' +
+              '<a class="gift-payment-tool-btn" download="qr-thanh-toan-' + state.donateId + '.png" href="' + currentQr + '" id="gift-payment-save-qr" rel="noopener" target="_blank">📥 Mở / Lưu mã QR</a>' +
+            '</div>' +
+            '<p class="gift-payment-warning"><strong>Lưu ý:</strong> Không chỉnh sửa nội dung chuyển khoản. Hãy giữ đúng Donate ID và thanh toán ít nhất số tiền tối thiểu; giao dịch thiếu tiền sẽ không tạo được quà.</p>' +
           '</div>' +
-          '<p class="gift-payment-warning"><strong>Lưu ý:</strong> Không chỉnh sửa nội dung chuyển khoản. Hãy giữ đúng Donate ID và thanh toán ít nhất số tiền tối thiểu; giao dịch thiếu tiền sẽ không tạo được quà.</p>' +
           '<p class="gift-payment-status" id="gift-payment-status"></p>' +
           '<div class="gift-payment-action" id="gift-payment-action"></div>' +
           '<p class="gift-payment-help">Bạn có thể chuyển sang app ngân hàng rồi quay lại; phiên thanh toán &amp; ảnh gốc luôn được tự động khôi phục.</p>' +
         '</div>';
+    }
+
+    function setPayboxCompact(compact) {
+      var root = popup();
+      var box = root && root.querySelector('#gift-payment-paybox');
+      if (box) box.classList.toggle('is-hidden', Boolean(compact));
     }
 
     function onAppReturn() {
@@ -225,6 +322,7 @@
     function open(resumed) {
       closedForCompletion = false;
       checkAttempts = 0;
+      activeProgressApi = { setProgress: setProgress, clearProgress: clearProgress };
       swal.fire({
         title: (config.title || 'Thanh toán') + ' <small>#' + state.donateId + '</small>',
         html: paymentHtml(),
@@ -266,6 +364,7 @@
         },
         willClose: function () {
           clearPoll();
+          stopProgressTrickle();
           unbindReturnListeners();
           // Keep pending/checking/paid state so a reload or bank-app return can recover it.
           if (!closedForCompletion) persist();
@@ -297,18 +396,39 @@
       if (!state || state.status !== 'paid' || processing) return;
       processing = true;
       setAction('');
-      setStatus('Đã nhận thanh toán! Đang tải ảnh và tạo link quà…', 'gift-payment-status gift-payment-success');
+      setCancelVisible(false);
+      setPayboxCompact(true);
+      setStatus('✓ Thanh toán thành công! Đang tạo link quà cho bạn…', 'gift-payment-status gift-payment-success');
+      startProgressTrickle();
       var paidSnapshot = copy(state);
       Promise.resolve(config.onPaid(paidSnapshot)).then(function (completed) {
-        processing = false;
         if (completed === false) {
+          processing = false;
+          clearProgress();
+          setCancelVisible(true);
           setAction('retry');
           setStatus('Đã nhận thanh toán nhưng chưa tạo được quà. Bạn có thể thử tạo lại link.', 'gift-payment-status gift-payment-error');
           return;
         }
-        complete();
+        if (popup() && popup().querySelector('#gift-payment-progress')) {
+          setProgress(100, 'Tạo link quà thành công!');
+          setStatus('✓ Hoàn tất tạo link quà!', 'gift-payment-status gift-payment-success');
+          global.setTimeout(function () {
+            processing = false;
+            complete();
+            if (swal.close) {
+              var cur = popup();
+              if (cur && cur.querySelector('#gift-payment-progress')) swal.close();
+            }
+          }, 420);
+        } else {
+          processing = false;
+          complete();
+        }
       }).catch(function () {
         processing = false;
+        clearProgress();
+        setCancelVisible(true);
         setAction('retry');
         setStatus('Đã nhận thanh toán nhưng chưa tạo được quà. Bạn có thể thử tạo lại link.', 'gift-payment-status gift-payment-error');
       });
@@ -386,11 +506,39 @@
       return true;
     }
 
-    function cancel() { clearPoll(); unbindReturnListeners(); inFlight = false; state = null; processing = false; remove(config.storageKey); }
-    function complete() { clearPoll(); unbindReturnListeners(); inFlight = false; closedForCompletion = true; state = null; processing = false; remove(config.storageKey); }
+    function cancel() { clearPoll(); stopProgressTrickle(); unbindReturnListeners(); inFlight = false; state = null; processing = false; remove(config.storageKey); }
+    function complete() { clearPoll(); stopProgressTrickle(); unbindReturnListeners(); inFlight = false; closedForCompletion = true; state = null; processing = false; remove(config.storageKey); }
 
-    return { start: start, resume: resume, cancel: cancel, complete: complete, snapshot: function () { return state ? copy(state) : null; } };
+    return {
+      start: start,
+      resume: resume,
+      cancel: cancel,
+      complete: complete,
+      setProgress: setProgress,
+      clearProgress: clearProgress,
+      snapshot: function () { return state ? copy(state) : null; }
+    };
   }
 
-  global.GiftPayment = { version: VERSION, create: create };
+  global.GiftPayment = {
+    version: VERSION,
+    create: create,
+    setProgress: function (percent, label) {
+      if (activeProgressApi && activeProgressApi.setProgress) {
+        activeProgressApi.setProgress(percent, label);
+        return;
+      }
+      var root = global.Swal && global.Swal.getPopup && global.Swal.getPopup();
+      renderProgressOnPopup(root, percent, label);
+    },
+    clearProgress: function () {
+      if (activeProgressApi && activeProgressApi.clearProgress) {
+        activeProgressApi.clearProgress();
+        return;
+      }
+      var root = global.Swal && global.Swal.getPopup && global.Swal.getPopup();
+      var box = root && root.querySelector('#gift-payment-progress');
+      if (box) box.remove();
+    }
+  };
 })(window);

@@ -1,4 +1,4 @@
-/* CuongbokIT client-side image upload runtime v1.
+/* CuongbokIT client-side image upload runtime v1.0.6
  *
  * The config is deliberately public: browser-direct ImgBB uploads require a
  * browser-visible key. Keep this file free of gift-specific UI and load it
@@ -36,6 +36,10 @@
 
   function renderCreateProgress(percent, label) {
     try {
+      if (global.GiftPayment && typeof global.GiftPayment.setProgress === 'function') {
+        global.GiftPayment.setProgress(percent, label);
+        return;
+      }
       var root = global.Swal && global.Swal.getPopup && global.Swal.getPopup();
       var status = root && root.querySelector('#gift-payment-status');
       if (!status) return;
@@ -64,13 +68,19 @@
   function setCreateProgress(completed, total) {
     var count = Math.max(0, Number(total) || 0);
     var done = Math.max(0, Math.min(count, Number(completed) || 0));
-    var percent = count ? Math.floor(done / count * 90) : 90;
-    renderCreateProgress(percent, done < count ? 'Đang tải ảnh ' + done + '/' + count : 'Đang lưu link');
+    var percent = count ? Math.round(18 + (done / count) * 62) : 82;
+    var label = done < count
+      ? 'Đang tải ảnh kỷ niệm (' + (done + 1) + '/' + count + ')…'
+      : 'Đã tải xong ảnh! Đang lưu quà & tạo link…';
+    renderCreateProgress(percent, label);
   }
 
-  function finishCreateProgress() { renderCreateProgress(100, 'Đã tạo link'); }
+  function finishCreateProgress() { renderCreateProgress(100, 'Tạo link quà thành công!'); }
   function clearCreateProgress() {
     try {
+      if (global.GiftPayment && typeof global.GiftPayment.clearProgress === 'function') {
+        global.GiftPayment.clearProgress();
+      }
       var root = global.Swal && global.Swal.getPopup && global.Swal.getPopup();
       var node = root && root.querySelector('.gift-create-progress');
       if (node) node.remove();
@@ -79,9 +89,6 @@
 
   function getConfig() {
     if (configPromise) return configPromise;
-    // A unique query string makes CDN/browser caches revalidate this public
-    // configuration whenever a customer starts an upload session. Changing
-    // only gift-upload-config.v1.json is therefore enough to rotate a key.
     configPromise = fetch(CONFIG_URL + '?cacheBust=' + Date.now(), { cache: 'no-store' })
       .then(function (response) {
         if (!response.ok) throw error('Không tải được cấu hình upload.');
@@ -119,8 +126,6 @@
         });
         var data = await response.json().catch(function () { return null; });
         if (!response.ok || !data || !data.success || !data.data || !data.data.url) {
-          // ImgBB reports its rate limit as HTTP 400 / error code 100.
-          // Do not quarantine a key for an invalid image or a network error.
           if ((data && data.error && Number(data.error.code) === 100) ||
               response.status === 429 || response.status === 401) {
             disableKey(key);
