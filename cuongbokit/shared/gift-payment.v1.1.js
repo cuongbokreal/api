@@ -1,20 +1,22 @@
 /*
- * CuongbokIT Gift Payment Runtime v1.1.4
+ * CuongbokIT Gift Payment Runtime v1.1.6
  *
  * Browser-only. Payment validity is still decided only by the configured
  * Apps Script endpoint. With manualStart enabled, no transaction request is
  * made until the customer explicitly confirms they have transferred money.
  *
- * v1.1.4 improvements:
- * - Smooth animated 0% -> 100% progress bar inside the payment modal from
- *   payment confirmation through image upload, gift.save, and link/QR completion.
- * - Exposes GiftPayment.setProgress(pct, label) & clearProgress() for exact
- *   multi-stage updates across all gift creators and GiftUpload.
+ * v1.1.6 improvements:
+ * - Built-in runtime.rescue(donateId): Smart Paid-ID Rescue across all gifts
+ *   so paid customers whose tab was killed can finish creating their link from
+ *   the Donate ID lookup box without paying twice.
+ * - Smooth animated 0% -> 100% progress bar + exact error surfacing inside modal.
+ * - One-tap "Copy nội dung CK" & "Mở / Lưu mã QR" + instant return-from-app poll.
+ * - localStorage mirror + prevents stale paid-modal loops when onPaid succeeds.
  */
 (function (global) {
   'use strict';
 
-  var VERSION = '1.1.5';
+  var VERSION = '1.1.6';
   var activeProgressApi = null;
 
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
@@ -53,6 +55,12 @@
     catch (error) { /* Ignore unavailable browser storage. */ }
     try { global.localStorage.removeItem(key + '.ls'); }
     catch (ignoredLocal) {}
+  }
+
+  function parseAmount(v) {
+    if (typeof v === 'number' && isFinite(v)) return Math.floor(v);
+    var digits = String(v || '').trim().replace(/[.,]\d{1,2}$/, '').replace(/[^0-9]/g, '');
+    return digits ? Number(digits) : 0;
   }
 
   function copyText(text) {
@@ -271,7 +279,7 @@
         : 'Quét mã trong app ngân hàng. Khi quay lại trang này, hệ thống sẽ tự kiểm tra giao dịch.';
       var currentQr = qrUrl();
       return '' +
-        '<div class="gift-payment" data-gift-payment="v1.1.4">' +
+        '<div class="gift-payment" data-gift-payment="v1.1.6">' +
           '<div class="gift-payment-paybox" id="gift-payment-paybox">' +
             '<p class="gift-payment-copy">' + copyTextMsg + '</p>' +
             '<label class="gift-payment-label" for="gift-payment-amount">Số tiền donate</label>' +
@@ -319,7 +327,7 @@
       global.removeEventListener('focus', onAppReturn);
     }
 
-    function open(resumed) {
+    function open(resumed, autoProcessPaid) {
       closedForCompletion = false;
       checkAttempts = 0;
       activeProgressApi = { setProgress: setProgress, clearProgress: clearProgress };
@@ -354,8 +362,13 @@
             setStatus('Đã khôi phục phiên đang kiểm tra giao dịch…');
             schedulePoll(0);
           } else if (state.status === 'paid') {
-            setAction('retry');
-            setStatus('Đã nhận thanh toán. Bạn có thể bấm nút bên dưới để tạo link quà ngay.', 'gift-payment-status gift-payment-success');
+            setPayboxCompact(true);
+            if (autoProcessPaid) {
+              processPaid();
+            } else {
+              setAction('retry');
+              setStatus('Đã nhận thanh toán. Bạn có thể bấm nút bên dưới để tạo link quà ngay.', 'gift-payment-status gift-payment-success');
+            }
           } else {
             setAction(manualStart ? 'confirm' : '');
             setStatus(resumed ? 'Đã khôi phục mã QR. Chỉ kiểm tra khi bạn bấm xác nhận.' : 'Sẵn sàng nhận thanh toán.');
@@ -367,7 +380,7 @@
           stopProgressTrickle();
           unbindReturnListeners();
           // Keep pending/checking/paid state so a reload or bank-app return can recover it.
-          if (!closedForCompletion) persist();
+          if (!closedForCompletion && !processing) persist();
         }
       });
     }
@@ -395,6 +408,7 @@
     function processPaid() {
       if (!state || state.status !== 'paid' || processing) return;
       processing = true;
+      activeProgressApi = { setProgress: setProgress, clearProgress: clearProgress };
       setAction('');
       setCancelVisible(false);
       setPayboxCompact(true);
@@ -408,6 +422,7 @@
             ? String(result.message)
             : 'Đã nhận thanh toán nhưng chưa tạo được quà. Bạn có thể thử tạo lại link.';
           processing = false;
+          persist();
           clearProgress();
           setCancelVisible(true);
           setAction('retry');
@@ -435,6 +450,7 @@
           ? String(err.message)
           : 'Đã nhận thanh toán nhưng chưa tạo được quà. Bạn có thể thử tạo lại link.';
         processing = false;
+        persist();
         clearProgress();
         setCancelVisible(true);
         setAction('retry');
@@ -479,6 +495,59 @@
       });
     }
 
+    /**
+     * Smart Paid-ID Rescue: if a customer already paid on SePay (e.g. killed tab)
+     * before gift.save completed, verify their Donate ID on SePay and let them
+     * finish creating the gift immediately without paying twice.
+     */
+    function rescue(donateId) {
+      var key = String(donateId || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (!key) return Promise.resolve({ handled: false });
+      var minAmt = Number(config.minAmount) || 0;
+      var probeState = {
+        version: VERSION,
+        giftId: config.giftId || '',
+        donateId: key,
+        amount: minAmt,
+        status: 'paid',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + expiresInMs
+      };
+      return request(config.statusUrl(probeState), requestTimeoutMs).then(function (data) {
+        var rows = Array.isArray(data) ? data : [];
+        var maxSingle = rows.reduce(function (best, r) {
+          return (r && r.paid === true) ? Math.max(best, parseAmount(r['Số tiền'])) : best;
+        }, 0);
+        if (maxSingle >= minAmt && maxSingle > 0) {
+          probeState.amount = maxSingle;
+          return swal.fire({
+            icon: 'success',
+            title: 'Đã xác nhận thanh toán #' + key + ' (' + maxSingle.toLocaleString('vi-VN') + 'đ)!',
+            html: 'Hệ thống đã nhận chuyển khoản nhưng quà chưa kịp lưu do bị thoát trình duyệt.<br><br>Hãy đảm bảo bạn đã điền nội dung &amp; chọn ảnh trên trang, rồi bấm <b>Hoàn tất &amp; Tạo link ngay</b> (<b>không cần chuyển khoản lại</b>).',
+            showCancelButton: true,
+            confirmButtonText: 'Hoàn tất & Tạo link ngay',
+            cancelButtonText: 'Để mình kiểm tra lại nội dung'
+          }).then(function (ask) {
+            if (!ask.isConfirmed) return { handled: true, ok: false };
+            state = probeState;
+            persist();
+            open(true, true);
+            return { handled: true, ok: true };
+          });
+        }
+        if (maxSingle > 0 && maxSingle < minAmt) {
+          return swal.fire(
+            'Giao dịch chưa đủ mức tối thiểu',
+            'Hệ thống đã nhận ' + maxSingle.toLocaleString('vi-VN') + 'đ cho mã #' + key + ', thấp hơn mức tối thiểu ' + minAmt.toLocaleString('vi-VN') + 'đ. Vui lòng liên hệ hỗ trợ hoặc chuyển đúng số tiền tối thiểu.',
+            'warning'
+          ).then(function () { return { handled: true, ok: false }; });
+        }
+        return { handled: false };
+      }).catch(function () {
+        return { handled: false };
+      });
+    }
+
     function start() {
       if (state && (state.status === 'pending' || state.status === 'checking' || state.status === 'paid') && !isExpired()) {
         open(true);
@@ -520,6 +589,7 @@
     return {
       start: start,
       resume: resume,
+      rescue: rescue,
       cancel: cancel,
       complete: complete,
       setProgress: setProgress,
